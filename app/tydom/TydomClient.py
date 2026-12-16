@@ -1,8 +1,10 @@
+import asyncio
 import base64
 import http.client
 import json
 import logging
 import os
+import re
 import ssl
 import sys
 
@@ -21,6 +23,19 @@ from .const import (
 from health.HealthState import HealthState
 
 logger = logging.getLogger(__name__)
+
+# One field of a WWW-Authenticate header: key=value, the value either quoted
+# or bare. Read by name, never by position: hubs do not all list the fields in
+# the same order.
+DIGEST_FIELD = re.compile(
+    r"(?P<key>[A-Za-z][A-Za-z0-9_-]*)\s*=\s*"
+    r'(?:"(?P<quoted>[^"]*)"|(?P<bare>[^\s,]+))'
+)
+
+# Since firmware 03.27.x a local hub closes a websocket that has been idle for
+# 60 s. That is far below the default 300 s polling interval, and protocol
+# level pings do not reset the hub's timer: only an application message does.
+LOCAL_KEEPALIVE_INTERVAL = 30
 
 
 class TydomClient:
@@ -67,6 +82,10 @@ class TydomClient:
 
         self.health_state = HealthState()
 
+        # Application level keep-alive, set per connection mode below.
+        self.keepalive_interval = None
+        self.keepalive_task = None
+
         # Set Host, ssl context and prefix for remote or local connection
         if self.host == MEDIATION_URL:
             logger.info("Configure remote mode (%s)", self.host)
@@ -82,6 +101,7 @@ class TydomClient:
             self.ssl_context.options |= 0x4
             self.cmd_prefix = ""
             self.ping_timeout = None
+            self.keepalive_interval = LOCAL_KEEPALIVE_INTERVAL
 
     @staticmethod
     def getTydomCredentials(login: str, password: str, macaddress: str):
@@ -171,17 +191,12 @@ class TydomClient:
         logger.debug(res.read())
         res.read()
 
-        # Get authentication
+        # Get authentication. Some installations answer without a challenge:
+        # there is then nothing to authenticate against.
         websocket_headers = {}
-        try:
-            # Local installations are unauthenticated but we don't *know* that for certain
-            # so we'll EAFP, try to use the header and fallback if we're
-            # unable.
-            nonce = res.headers["WWW-Authenticate"].split(",", 3)
-            # Build websocket headers
-            websocket_headers = {"Authorization": self.build_digest_headers(nonce)}
-        except AttributeError:
-            pass
+        challenge = res.headers.get("WWW-Authenticate")
+        if challenge:
+            websocket_headers = {"Authorization": self.build_digest_headers(challenge)}
 
         logger.debug("Upgrading http connection to websocket....")
 
@@ -205,12 +220,25 @@ class TydomClient:
             )
             logger.info("Connected to tydom")
             self.health_state.update_tydom_status(True)
+            self.start_keepalive()
             return self.connection
         except Exception as e:
             logger.error("Exception when trying to connect with websocket (%s)", e)
+            if websocket_headers:
+                # A hub that dislikes the credentials does not answer 401 a
+                # second time: it drops the connection, and the websocket
+                # library reports a missing HTTP response. Say so, otherwise
+                # the next person reads this as a network problem.
+                logger.error(
+                    "The hub closed the connection instead of answering. If the "
+                    "error mentions a missing HTTP response, the credentials "
+                    "were most likely rejected: check TYDOM_MAC and "
+                    "TYDOM_PASSWORD."
+                )
             sys.exit(1)
 
     async def disconnect(self):
+        self.stop_keepalive()
         if self.connection is not None:
             logger.info("Disconnecting")
             await self.connection.close()
@@ -223,22 +251,90 @@ class TydomClient:
     def generate_random_key():
         return base64.b64encode(os.urandom(16))
 
+    @staticmethod
+    def parse_digest_challenge(header):
+        """Read a ``WWW-Authenticate: Digest ...`` header into a dict.
+
+        Fields are keyed by their lowercased name, so the hub is free to send
+        them in any order, and to send ones we do not know about.
+        """
+        value = header.strip()
+        if value[:7].lower() == "digest ":
+            value = value[7:]
+        return {
+            match.group("key").lower(): (
+                match.group("quoted")
+                if match.group("quoted") is not None
+                else match.group("bare")
+            )
+            for match in DIGEST_FIELD.finditer(value)
+        }
+
     # Build the headers of Digest Authentication
-    def build_digest_headers(self, nonce):
+    def build_digest_headers(self, challenge):
+        """Answer the hub's Digest challenge.
+
+        The realm is taken from the challenge rather than assumed. It is hashed
+        into HA1, so a hard-coded value silently produces a wrong response:
+        firmware 03.27.x renamed the local realm from ``protected area`` to
+        ``Protected Area`` and every local connection stopped working.
+        """
+        chal = self.parse_digest_challenge(challenge)
+        if "nonce" not in chal:
+            raise ValueError("No nonce in the authentication challenge sent by the hub")
+        # Older firmwares omitted some fields; keep the historical values as a
+        # fallback so those hubs keep working.
+        chal.setdefault(
+            "realm", "ServiceMedia" if self.remote_mode is True else "protected area"
+        )
+        chal.setdefault("qop", "auth")
+
         digest_auth = HTTPDigestAuth(self.mac, self.password)
-        chal = dict()
-        chal["nonce"] = nonce[2].split("=", 1)[1].split('"')[1]
-        chal["realm"] = "ServiceMedia" if self.remote_mode is True else "protected area"
-        chal["qop"] = "auth"
         digest_auth._thread_local.chal = chal
-        digest_auth._thread_local.last_nonce = nonce
-        digest_auth._thread_local.nonce_count = 1
-        return digest_auth.build_digest_header(
+        # Anything different from the nonce we just received, so that requests
+        # starts the counter at nc=00000001.
+        digest_auth._thread_local.last_nonce = ""
+        digest_auth._thread_local.nonce_count = 0
+        header = digest_auth.build_digest_header(
             "GET",
             "https://{host}:443/mediation/client?mac={mac}&appli=1".format(
                 host=self.host, mac=self.mac
             ),
         )
+        if header is None:
+            # requests answers None for a hash it cannot compute, e.g. an
+            # algorithm it does not know. Say which one, rather than sending
+            # an empty Authorization header and failing further away.
+            raise ValueError(
+                "Cannot answer the hub's Digest challenge (algorithm={})".format(
+                    chal.get("algorithm", "MD5")
+                )
+            )
+        return header
+
+    def start_keepalive(self):
+        """Start pinging the hub, when the connection mode needs it."""
+        self.stop_keepalive()
+        if self.keepalive_interval:
+            self.keepalive_task = asyncio.ensure_future(self.keepalive_loop())
+
+    def stop_keepalive(self):
+        if self.keepalive_task is not None:
+            self.keepalive_task.cancel()
+            self.keepalive_task = None
+
+    async def keepalive_loop(self):
+        """Send an application ping often enough to hold the session open."""
+        while True:
+            await asyncio.sleep(self.keepalive_interval)
+            if self.connection is None:
+                return
+            try:
+                await self.ping()
+            except Exception as e:
+                # listen_tydom() sees the closed connection and reconnects.
+                logger.debug("Keep-alive ping failed (%s)", e)
+                return
 
     async def notify_alive(self, msg="OK"):
         pass
