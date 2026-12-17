@@ -624,6 +624,37 @@ class MessageHandler:
                     element_name = elem["name"]
                     element_value = elem["value"]
                     element_validity = elem["validity"]
+
+                    # Radio transmitters send transient actions, not persistent states.
+                    # Only unsolicited device updates may produce button events:
+                    # never replay a cached action from an HTTP polling response.
+                    if (
+                        element_name == "action"
+                        and element_validity == "upToDate"
+                        and isinstance(element_value, str)
+                        and element_value not in ("", "IDLE")
+                        and "PUT /devices/data" in str(self.incoming_bytes[:40])
+                    ):
+                        try:
+                            client = self.mqtt_client.mqtt_client
+                            if client is not None:
+                                client.publish(
+                                    f"tydom/{device_id}/endpoints/{endpoint_id}/data/action",
+                                    json.dumps({
+                                        "name": "action",
+                                        "value": element_value,
+                                        "event_type": (
+                                            "long_press_end" if element_value.endswith("_LONG")
+                                            else "press_end"
+                                        ),
+                                    }),
+                                    qos=0,
+                                    retain=False,
+                                )
+                        except Exception:
+                            logger.exception("Unable to publish transient Tydom action")
+
+
                     print_id = name_of_id if len(name_of_id) != 0 else device_id
 
                     if type_of_id == "light":
