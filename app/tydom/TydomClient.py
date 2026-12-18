@@ -177,10 +177,12 @@ class TydomClient:
             # Local installations are unauthenticated but we don't *know* that for certain
             # so we'll EAFP, try to use the header and fallback if we're
             # unable.
-            nonce = res.headers["WWW-Authenticate"].split(",", 3)
+            www_authenticate = res.headers["WWW-Authenticate"]
             # Build websocket headers
-            websocket_headers = {"Authorization": self.build_digest_headers(nonce)}
-        except AttributeError:
+            websocket_headers = {
+                "Authorization": self.build_digest_headers(www_authenticate)
+            }
+        except (AttributeError, TypeError):
             pass
 
         logger.debug("Upgrading http connection to websocket....")
@@ -224,15 +226,19 @@ class TydomClient:
         return base64.b64encode(os.urandom(16))
 
     # Build the headers of Digest Authentication
-    def build_digest_headers(self, nonce):
+    def build_digest_headers(self, www_authenticate):
+        # Use the challenge exactly as the gateway sent it (realm, nonce,
+        # qop, opaque). The realm is part of the digest hash and is
+        # case-sensitive: recent Tydom firmwares answer "Protected Area"
+        # instead of "protected area", so a hard-coded value breaks auth.
+        chal = requests.utils.parse_dict_header(www_authenticate.split(" ", 1)[1])
+        chal.setdefault(
+            "realm", "ServiceMedia" if self.remote_mode is True else "protected area"
+        )
+        chal.setdefault("qop", "auth")
         digest_auth = HTTPDigestAuth(self.mac, self.password)
-        chal = dict()
-        chal["nonce"] = nonce[2].split("=", 1)[1].split('"')[1]
-        chal["realm"] = "ServiceMedia" if self.remote_mode is True else "protected area"
-        chal["qop"] = "auth"
+        digest_auth.init_per_thread_state()
         digest_auth._thread_local.chal = chal
-        digest_auth._thread_local.last_nonce = nonce
-        digest_auth._thread_local.nonce_count = 1
         return digest_auth.build_digest_header(
             "GET",
             "https://{host}:443/mediation/client?mac={mac}&appli=1".format(
