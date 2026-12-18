@@ -177,10 +177,12 @@ class TydomClient:
             # Local installations are unauthenticated but we don't *know* that for certain
             # so we'll EAFP, try to use the header and fallback if we're
             # unable.
-            nonce = res.headers["WWW-Authenticate"].split(",", 3)
+            www_authenticate = res.headers["WWW-Authenticate"]
             # Build websocket headers
-            websocket_headers = {"Authorization": self.build_digest_headers(nonce)}
-        except AttributeError:
+            websocket_headers = {
+                "Authorization": self.build_digest_headers(www_authenticate)
+            }
+        except (AttributeError, TypeError):
             pass
 
         logger.debug("Upgrading http connection to websocket....")
@@ -224,15 +226,19 @@ class TydomClient:
         return base64.b64encode(os.urandom(16))
 
     # Build the headers of Digest Authentication
-    def build_digest_headers(self, nonce):
+    def build_digest_headers(self, www_authenticate):
+        # Use the challenge exactly as the gateway sent it (realm, nonce,
+        # qop, opaque). The realm is part of the digest hash and is
+        # case-sensitive: recent Tydom firmwares answer "Protected Area"
+        # instead of "protected area", so a hard-coded value breaks auth.
+        chal = requests.utils.parse_dict_header(www_authenticate.split(" ", 1)[1])
+        chal.setdefault(
+            "realm", "ServiceMedia" if self.remote_mode is True else "protected area"
+        )
+        chal.setdefault("qop", "auth")
         digest_auth = HTTPDigestAuth(self.mac, self.password)
-        chal = dict()
-        chal["nonce"] = nonce[2].split("=", 1)[1].split('"')[1]
-        chal["realm"] = "ServiceMedia" if self.remote_mode is True else "protected area"
-        chal["qop"] = "auth"
+        digest_auth.init_per_thread_state()
         digest_auth._thread_local.chal = chal
-        digest_auth._thread_local.last_nonce = nonce
-        digest_auth._thread_local.nonce_count = 1
         return digest_auth.build_digest_header(
             "GET",
             "https://{host}:443/mediation/client?mac={mac}&appli=1".format(
@@ -244,7 +250,10 @@ class TydomClient:
         pass
 
     def add_poll_device_url(self, url):
-        self.poll_device_urls.append(url)
+        # /devices/cmeta is parsed again on every reconnect and config refresh:
+        # skip known URLs so the poll list does not grow on each pass.
+        if url not in self.poll_device_urls:
+            self.poll_device_urls.append(url)
 
     # Send Generic  message
     async def send_message(self, method, msg):
@@ -463,8 +472,16 @@ class TydomClient:
         req = "GET"
         await self.send_message(method=req, msg=msg_type)
 
+    # Members of the Tydom groups (e.g. the opening detectors of a window)
+    async def get_groups_file(self):
+        msg_type = "/groups/file"
+        req = "GET"
+        await self.send_message(method=req, msg=msg_type)
+
     async def get_data(self):
         await self.get_configs_file()
+        # Before devices data, so detectors are published in their window group
+        await self.get_groups_file()
         await self.get_devices_cmeta()
         await self.get_devices_data()
         await self.get_areas_data()
