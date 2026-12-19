@@ -52,6 +52,9 @@ class TydomClient:
         self.incoming = None
         # Some devices (like Tywatt) need polling
         self.poll_device_urls = []
+        # cdata commands declared by each endpoint in GET /devices/cmeta,
+        # keyed by "<endpoint_id>_<device_id>"
+        self.cdata_commands = {}
         self.current_poll_index = 0
         self.in_memory = {}
         self.polling_interval = int(polling_interval)
@@ -242,6 +245,35 @@ class TydomClient:
 
     async def notify_alive(self, msg="OK"):
         pass
+
+    def set_cdata_commands(self, device_id, endpoint_id, names):
+        self.cdata_commands[f"{endpoint_id}_{device_id}"] = set(names)
+
+    def alarm_uses_data_commands(self, device_id, alarm_id):
+        """True for alarm units driven through PUT .../data (Tyxal 1st gen).
+
+        A Tyxal 1st generation unit (e.g. CSX 40) does not declare ``alarmCmd``
+        in its cdata metadata: it only offers ``partCmd`` (and ``histo``), and
+        rejects ``cdata?name=alarmCmd`` with HTTP 500. Its ``alarmCmd`` is a
+        writable data point instead (OFF / ON / FORCED_ON). Unknown metadata
+        keeps the historical cdata behaviour.
+        """
+        names = self.cdata_commands.get(f"{alarm_id}_{device_id}")
+        return names is not None and "alarmCmd" not in names and "partCmd" in names
+
+    async def put_alarm_part(self, device_id, alarm_id, value, part):
+        """Arm / disarm one part (1-4) of a Tyxal 1st generation alarm."""
+        body = json.dumps({"value": str(value), "part": int(part)})
+        str_request = (
+            self.cmd_prefix
+            + f"PUT /devices/{device_id}/endpoints/{alarm_id}/cdata?name=partCmd HTTP/1.1\r\n"
+            + f"Content-Length: {len(body)}\r\n"
+            + "Content-Type: application/json; charset=UTF-8\r\nTransac-Id: 0\r\n\r\n"
+            + body
+            + "\r\n\r\n"
+        )
+        logger.debug("Sending message to tydom (PUT cdata partCmd %s)", body)
+        await self.connection.send(bytes(str_request, "ascii"))
 
     def add_poll_device_url(self, url):
         self.poll_device_urls.append(url)

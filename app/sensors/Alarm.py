@@ -97,6 +97,12 @@ class Alarm:
     async def put_alarm_state(
         tydom_client, device_id, alarm_id, home_zone, night_zone, asked_state=None
     ):
+        if tydom_client.alarm_uses_data_commands(device_id, alarm_id):
+            await Alarm.put_alarm_state_first_gen(
+                tydom_client, device_id, alarm_id, home_zone, night_zone, asked_state
+            )
+            return
+
         value = None
         zone_id = None
 
@@ -126,3 +132,38 @@ class Alarm:
         await tydom_client.put_alarm_cdata(
             device_id=device_id, alarm_id=alarm_id, value=value, zone_id=zone_id
         )
+
+    @staticmethod
+    async def put_alarm_state_first_gen(
+        tydom_client, device_id, alarm_id, home_zone, night_zone, asked_state
+    ):
+        """Tyxal 1st generation (CSX 40): no PIN, alarmCmd is a data point.
+
+        - total arm / disarm : PUT .../data alarmCmd = ON / OFF
+        - forced arm         : alarmCmd = FORCED_ON (arms despite an open
+                               issue; the faulty detectors are then excluded),
+                               mapped to Home Assistant "arm custom bypass"
+        - home / night       : PUT .../cdata?name=partCmd {"value":"ON","part":n}
+        - acknowledge        : PUT .../data ackEventCmd = ACK
+        """
+        logger.info("Tyxal 1st gen command requested: %s", asked_state)
+        if asked_state == "ARM_AWAY":
+            await tydom_client.put_devices_data(device_id, alarm_id, "alarmCmd", "ON")
+        elif asked_state == "DISARM":
+            await tydom_client.put_devices_data(device_id, alarm_id, "alarmCmd", "OFF")
+        elif asked_state == "ARM_CUSTOM_BYPASS":
+            await tydom_client.put_devices_data(
+                device_id, alarm_id, "alarmCmd", "FORCED_ON"
+            )
+        elif asked_state == "ARM_HOME":
+            await tydom_client.put_alarm_part(device_id, alarm_id, "ON", home_zone)
+        elif asked_state == "ARM_NIGHT":
+            await tydom_client.put_alarm_part(device_id, alarm_id, "ON", night_zone)
+        elif asked_state == "ACK":
+            await tydom_client.put_devices_data(
+                device_id, alarm_id, "ackEventCmd", "ACK"
+            )
+        else:
+            logger.warning(
+                "Alarm command %s is not supported by this Tyxal unit", asked_state
+            )
