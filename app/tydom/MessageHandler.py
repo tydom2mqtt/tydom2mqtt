@@ -335,10 +335,14 @@ class MessageHandler:
                 logger.debug("PUT /devices/data or /areas/data message detected !")
                 try:
                     try:
-                        incoming = self.parse_put_response(bytes_str)
-                    except BaseException:
-                        # Tywatt response starts at 7
-                        incoming = self.parse_put_response(bytes_str, 7)
+                        incoming = self.parse_http_body(bytes_str)
+                    except ValueError:
+                        # Fall back to the historical line-based parser
+                        try:
+                            incoming = self.parse_put_response(bytes_str)
+                        except BaseException:
+                            # Tywatt response starts at 7
+                            incoming = self.parse_put_response(bytes_str, 7)
                     await self.parse_response(incoming)
                 except BaseException as e:
                     logger.error(
@@ -1159,6 +1163,35 @@ class MessageHandler:
 
                     except Exception as e:
                         logger.error("Error when parsing msg_cdata (%s)", e)
+
+    def parse_http_body(self, bytes_str):
+        """Return the JSON body of a raw Tydom HTTP message, re-serialised.
+
+        Decodes ``Transfer-Encoding: chunked`` properly, whatever the number of
+        header lines. ``parse_put_response`` assumes a fixed number of header
+        lines: on ``PUT /devices/cdata`` messages (which carry an extra
+        ``Transac-Id`` header) it starts on a chunk-size line, and a size such
+        as ``E6`` then yields ``42E6`` - a valid JSON number - so the message
+        is silently lost.
+
+        Raises ``ValueError`` (including ``json.JSONDecodeError``) when the
+        message cannot be decoded.
+        """
+        raw = bytes_str[len(self.cmd_prefix) :]
+        head, separator, body = raw.partition(b"\r\n\r\n")
+        if not separator:
+            raise ValueError("No HTTP header/body separator")
+        if b"transfer-encoding: chunked" not in head.lower():
+            return json.dumps(json.loads(body.decode("utf-8")))
+        output = b""
+        while body:
+            size_line, _, rest = body.partition(b"\r\n")
+            size = int(size_line.split(b";")[0].strip() or b"0", 16)
+            if size == 0:
+                break
+            output += rest[:size]
+            body = rest[size + 2 :]
+        return json.dumps(json.loads(output.decode("utf-8")))
 
     # PUT response DIRTY parsing
     def parse_put_response(self, bytes_str, start=6):
