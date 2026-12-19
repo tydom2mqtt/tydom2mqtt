@@ -42,9 +42,9 @@ class Alarm:
         }
         self.config_alarm_topic = alarm_config_topic.format(id=self.id)
 
-        if self.alarm_pin is None:
-            self.config["code"] = self.alarm_pin
-            self.config["code_arm_required"] = "true"
+        # No "code" key when no PIN is configured: Home Assistant rejects
+        # "code": null, and the whole alarm entity then disappears ("no longer
+        # provided by the MQTT integration").
 
         self.config["json_attributes_topic"] = alarm_attributes_topic.format(id=self.id)
 
