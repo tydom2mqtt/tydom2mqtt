@@ -1,3 +1,4 @@
+import asyncio
 import base64
 import http.client
 import json
@@ -20,6 +21,7 @@ from .const import (
     MEDIATION_URL,
 )
 from health.HealthState import HealthState
+from sensors import AlarmHistory
 
 logger = logging.getLogger(__name__)
 
@@ -56,6 +58,16 @@ class TydomClient:
         # cdata commands declared by each endpoint in GET /devices/cmeta,
         # keyed by "<endpoint_id>_<device_id>"
         self.cdata_commands = {}
+        # Tyxal alarm logs (see sensors/AlarmHistory.py)
+        self.alarm_endpoint = None
+        self.alarm_mqtt = None
+        self.alarm_controls_published = False
+        self.alarm_snapshot = {}
+        self.history_pending_since = None
+        self.history_expected = 0
+        self.history_frames = 0
+        self.logs_unavailable = None
+        self._history_task = None
         self.current_poll_index = 0
         self.in_memory = {}
         self.polling_interval = int(polling_interval)
@@ -261,6 +273,97 @@ class TydomClient:
         """
         names = self.cdata_commands.get(f"{alarm_id}_{device_id}")
         return names is not None and "alarmCmd" not in names and "partCmd" in names
+
+    def alarm_supports_history(self, device_id, alarm_id):
+        names = self.cdata_commands.get(f"{alarm_id}_{device_id}")
+        return names is not None and "histo" in names
+
+    def register_alarm(self, device_id, endpoint_id, mqtt):
+        """Remember the alarm unit; publish its log controls once."""
+        self.alarm_endpoint = (device_id, endpoint_id)
+        self.alarm_mqtt = mqtt
+        if not self.alarm_controls_published and self.alarm_supports_history(
+            device_id, endpoint_id
+        ):
+            alarm_id = f"{endpoint_id}_{device_id}"
+            AlarmHistory.publish_controls(
+                mqtt, alarm_id, f"alarm_control_panel/tydom/{alarm_id}/set_alarm_state"
+            )
+            self.alarm_controls_published = True
+
+    async def get_alarm_history(self, log="EVENTS", nb_elem=3, force=False):
+        """Ask the alarm unit for its last events (log: EVENTS or ON_OFF).
+
+        One request at a time: the unit sends one event every 2-3 s over radio.
+        """
+        if self.alarm_endpoint is None or self.connection is None:
+            return
+        device_id, endpoint_id = self.alarm_endpoint
+        if not self.alarm_supports_history(device_id, endpoint_id):
+            return
+        loop = asyncio.get_running_loop()
+        if (
+            not force
+            and self.history_pending_since is not None
+            and loop.time() - self.history_pending_since < 45
+        ):
+            logger.debug("Tyxal log already being read, request skipped")
+            return
+        self.history_pending_since = loop.time()
+        self.history_expected = int(nb_elem)
+        self.history_frames = 0
+        logger.debug("Reading Tyxal %s log (%s events)", log, nb_elem)
+        await self.send_message(
+            method="GET",
+            msg=f"/devices/{device_id}/endpoints/{endpoint_id}/cdata"
+            f"?name=histo&type={log}&indexStart=0&nbElem={int(nb_elem)}",
+        )
+
+    def history_frame(self, index):
+        """Called for every histo frame received."""
+        self.history_frames += 1
+        self._set_logs_unavailable(False)
+        # No end marker (255) is guaranteed: stop at the last requested index
+        if index == 255 or (index is not None and index >= self.history_expected - 1):
+            self.history_pending_since = None
+
+    def _set_logs_unavailable(self, unavailable):
+        if unavailable != self.logs_unavailable and self.alarm_endpoint is not None:
+            self.logs_unavailable = unavailable
+            device_id, endpoint_id = self.alarm_endpoint
+            AlarmHistory.publish_unavailable(
+                self.alarm_mqtt, f"{endpoint_id}_{device_id}", unavailable
+            )
+
+    async def _wait_history_done(self, timeout=40):
+        loop = asyncio.get_running_loop()
+        end = loop.time() + timeout
+        while self.history_pending_since is not None and loop.time() < end:
+            await asyncio.sleep(1)
+        if self.history_pending_since is not None:
+            self.history_pending_since = None
+            if self.history_frames == 0:
+                self._set_logs_unavailable(True)
+
+    async def read_alarm_logs(self):
+        """Read the arming log, then the events log."""
+        await self.get_alarm_history("ON_OFF", 3, force=True)
+        await self._wait_history_done()
+        await self.get_alarm_history("EVENTS", 3, force=True)
+        await self._wait_history_done()
+
+    def schedule_alarm_logs(self, delay=15):
+        """Read the logs once, a few seconds after a state change."""
+
+        async def _later():
+            try:
+                await asyncio.sleep(delay)
+                await self.read_alarm_logs()
+            except Exception:
+                logger.exception("Tyxal log reading failed")
+
+        if self._history_task is None or self._history_task.done():
+            self._history_task = asyncio.ensure_future(_later())
 
     async def put_alarm_part(self, device_id, alarm_id, value, part):
         """Arm / disarm one part (1-4) of a Tyxal 1st generation alarm."""

@@ -97,10 +97,15 @@ class Alarm:
     async def put_alarm_state(
         tydom_client, device_id, alarm_id, home_zone, night_zone, asked_state=None
     ):
+        if asked_state == "READ_HISTORY":
+            tydom_client.schedule_alarm_logs(delay=1)
+            return
         if tydom_client.alarm_uses_data_commands(device_id, alarm_id):
             await Alarm.put_alarm_state_first_gen(
                 tydom_client, device_id, alarm_id, home_zone, night_zone, asked_state
             )
+            if asked_state == "ACK":
+                tydom_client.schedule_alarm_logs(delay=8)
             return
 
         value = None
