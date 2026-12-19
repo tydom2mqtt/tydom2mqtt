@@ -16,6 +16,45 @@ If you're concerned about your privacy, you can perform the following actions:
 ## Why alarm motion sensor activity isn't reported?
 - Alarm motion sensor activity isn't reported but when the alarm is fired then you get a cdata message so you can get the info (only when alarm is armed, pending and triggered).
 
+## How do I control a Tyxal 1st generation alarm (CSX 40)?
+1st generation Tyxal units do not accept the `alarmCmd` command used by Tyxal+
+(they answer `HTTP 500`). tydom2mqtt detects them automatically from the
+commands they declare (`partCmd` without `alarmCmd`) and drives them like the
+Tydom app does:
+
+| Home Assistant action | Sent to the alarm unit |
+|---|---|
+| Arm away | `alarmCmd` = `ON` |
+| Arm home / Arm night | `partCmd` on part `TYDOM_ALARM_HOME_ZONE` / `TYDOM_ALARM_NIGHT_ZONE` |
+| Arm custom bypass | `alarmCmd` = `FORCED_ON`: arms despite an open issue, faulty detectors are excluded |
+| Disarm | `alarmCmd` = `OFF` |
+
+No PIN is needed: `TYDOM_ALARM_PIN` can stay empty for these units.
+If "Arm away" seems to do nothing, an issue is probably open (low battery,
+detector not responding, opening left open): fix it, or use "Arm custom bypass".
+
+## Which detector triggered my Tyxal alarm?
+Alarm units that declare the `histo` command (Tyxal 1st generation) keep two
+logs, exposed on the alarm device:
+
+| Entity | Content |
+|---|---|
+| `Last alarm event` | intrusions, fire alarms, low batteries, supervision faults, acknowledgements, with the product involved (e.g. `Intrusion - Living room (motion detector)`) |
+| `Last arming` | arming / disarming, with the remote, keypad or Tydom used |
+| `systAlarmDefect` | alarm memory: an alarm was triggered and not acknowledged yet |
+| `Acknowledge alarm` button | clears the alarm memory |
+| `Read alarm logs` button | reads both logs now |
+| `Alarm logs unavailable` | the Tydom stopped answering log requests |
+
+The last 5 events of each log are in the `history` attribute. Products that do
+not show in the Tydom app (motion detectors, outdoor siren) do appear in the
+logs. The logs are read once at startup, then a few seconds after each alarm
+change (arming, disarming, trigger, fault): the unit answers slowly over radio,
+and the Tydom may stop answering when polled too often.
+
+If `Alarm logs unavailable` turns on, the alarm keeps working but its logs
+cannot be read until the Tydom is restarted (unplugged for 10 s).
+
 ## How to give a fixed IP to my device?
 Depending on your internet box, your tydom may change IP when reconnecting and lose the connection with Home Assistant.
 There is nothing in ([the official documentation](https://www.deltadore.fr/data/product_files/6700116/documents/notices/Install/fr/web_2705309_Rev2_Not_TYDOM_Home-EN_FR-rev02.pdf)) that explains this.

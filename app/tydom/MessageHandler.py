@@ -14,11 +14,26 @@ from sensors.Sensor import Sensor
 from sensors.Switch import Switch
 from sensors.ShHvac import ShHvac
 from sensors.AutomaticDoor import AutomaticDoor
+from sensors import AlarmHistory
+
+# Alarm attributes whose change triggers a reading of the Tyxal logs
+ALARM_LOG_TRIGGERS = (
+    "alarmMode",
+    "alarmState",
+    "systAlarmDefect",
+    "systBatteryDefect",
+    "unitBatteryDefect",
+    "systSupervisionDefect",
+    "systOpenIssue",
+    "unitAutoProtect",
+    "systAutoProtect",
+)
 
 logger = logging.getLogger(__name__)
 
 # Dicts
 deviceAlarmKeywords = [
+    "systAlarmDefect",  # alarm memory: triggered alarm not acknowledged yet
     "alarmMode",
     "alarmState",
     "alarmSOS",
@@ -335,10 +350,14 @@ class MessageHandler:
                 logger.debug("PUT /devices/data or /areas/data message detected !")
                 try:
                     try:
-                        incoming = self.parse_put_response(bytes_str)
-                    except BaseException:
-                        # Tywatt response starts at 7
-                        incoming = self.parse_put_response(bytes_str, 7)
+                        incoming = self.parse_http_body(bytes_str)
+                    except ValueError:
+                        # Fall back to the historical line-based parser
+                        try:
+                            incoming = self.parse_put_response(bytes_str)
+                        except BaseException:
+                            # Tywatt response starts at 7
+                            incoming = self.parse_put_response(bytes_str, 7)
                     await self.parse_response(incoming)
                 except BaseException as e:
                     logger.error(
@@ -511,6 +530,13 @@ class MessageHandler:
     async def parse_cmeta_data(self, parsed):
         for i in parsed:
             for endpoint in i["endpoints"]:
+                # Remember which cdata commands each endpoint accepts: the alarm
+                # needs it to pick the right command set (see Alarm.put_alarm_state)
+                self.tydom_client.set_cdata_commands(
+                    i["id"],
+                    endpoint["id"],
+                    [elem["name"] for elem in endpoint.get("cmetadata", [])],
+                )
                 if len(endpoint["cmetadata"]) > 0:
                     for elem in endpoint["cmetadata"]:
                         device_id = i["id"]
@@ -1017,8 +1043,9 @@ class MessageHandler:
 
                     elif "alarmMode" in attr_alarm and attr_alarm["alarmMode"] == "ON":
                         state = "armed_away"
-                    elif (
-                        "alarmMode" in attr_alarm and attr_alarm["alarmMode"] == "ZONE"
+                    elif "alarmMode" in attr_alarm and attr_alarm["alarmMode"] in (
+                        "ZONE",
+                        "PART",  # Tyxal 1st generation (CSX 40) partial arming
                     ):
                         state = "armed_home"
                     elif "alarmMode" in attr_alarm and attr_alarm["alarmMode"] == "OFF":
@@ -1031,6 +1058,29 @@ class MessageHandler:
 
                     if sos_state:
                         logger.warning("SOS !")
+
+                    # Tyxal logs: read them only when a watched value changes
+                    # (the Tydom stops serving them when polled too often)
+                    self.tydom_client.register_alarm(
+                        attr_alarm["device_id"],
+                        attr_alarm["endpoint_id"],
+                        self.mqtt_client,
+                    )
+                    snapshot = self.tydom_client.alarm_snapshot
+                    changed = [
+                        k
+                        for k in ALARM_LOG_TRIGGERS
+                        if k in attr_alarm
+                        and snapshot.get(k, attr_alarm[k]) != attr_alarm[k]
+                    ]
+                    for k in ALARM_LOG_TRIGGERS:
+                        if k in attr_alarm:
+                            snapshot[k] = attr_alarm[k]
+                    if changed and self.tydom_client.alarm_supports_history(
+                        attr_alarm["device_id"], attr_alarm["endpoint_id"]
+                    ):
+                        logger.debug("Alarm %s changed, reading Tyxal logs", changed)
+                        self.tydom_client.schedule_alarm_logs()
 
                     # alarm shall be update Whatever its state because sensor
                     # can be updated without any state
@@ -1071,6 +1121,19 @@ class MessageHandler:
                         )
 
                         for elem in endpoint["cdata"]:
+                            if elem.get("name") == "histo":
+                                values = elem.get("values", {})
+                                await AlarmHistory.handle(
+                                    values,
+                                    device_id,
+                                    endpoint_id,
+                                    self.mqtt_client,
+                                    log=elem.get("parameters", {}).get(
+                                        "type", "EVENTS"
+                                    ),
+                                )
+                                self.tydom_client.history_frame(values.get("index"))
+                                continue
                             if type_of_id == "conso":
                                 if elem["name"] == "energyIndex":
                                     device_class_of_id = "energy"
@@ -1159,6 +1222,35 @@ class MessageHandler:
 
                     except Exception as e:
                         logger.error("Error when parsing msg_cdata (%s)", e)
+
+    def parse_http_body(self, bytes_str):
+        """Return the JSON body of a raw Tydom HTTP message, re-serialised.
+
+        Decodes ``Transfer-Encoding: chunked`` properly, whatever the number of
+        header lines. ``parse_put_response`` assumes a fixed number of header
+        lines: on ``PUT /devices/cdata`` messages (which carry an extra
+        ``Transac-Id`` header) it starts on a chunk-size line, and a size such
+        as ``E6`` then yields ``42E6`` - a valid JSON number - so the message
+        is silently lost.
+
+        Raises ``ValueError`` (including ``json.JSONDecodeError``) when the
+        message cannot be decoded.
+        """
+        raw = bytes_str[len(self.cmd_prefix) :]
+        head, separator, body = raw.partition(b"\r\n\r\n")
+        if not separator:
+            raise ValueError("No HTTP header/body separator")
+        if b"transfer-encoding: chunked" not in head.lower():
+            return json.dumps(json.loads(body.decode("utf-8")))
+        output = b""
+        while body:
+            size_line, _, rest = body.partition(b"\r\n")
+            size = int(size_line.split(b";")[0].strip() or b"0", 16)
+            if size == 0:
+                break
+            output += rest[:size]
+            body = rest[size + 2 :]
+        return json.dumps(json.loads(output.decode("utf-8")))
 
     # PUT response DIRTY parsing
     def parse_put_response(self, bytes_str, start=6):

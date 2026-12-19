@@ -132,6 +132,15 @@ mqtt_client = MqttClient(
 )
 
 
+async def read_alarm_logs_at_startup():
+    """Read the Tyxal logs once; afterwards only on alarm changes."""
+    await asyncio.sleep(60)
+    try:
+        await tydom_client.read_alarm_logs()
+    except Exception:
+        logger.exception("read_alarm_logs_at_startup error")
+
+
 async def shutdown(signal, loop):
     logging.info("Received exit signal %s", signal.name)
     logging.info("Cancelling running tasks")
@@ -170,6 +179,7 @@ def main():
     loop.create_task(mqtt_client.connect())
     loop.create_task(listen_tydom())
     loop.create_task(poll_device_tydom())
+    loop.create_task(read_alarm_logs_at_startup())
     loop.run_forever()
 
 
