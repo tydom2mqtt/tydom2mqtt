@@ -2,6 +2,9 @@ FROM python:3.11-alpine3.22
 
 LABEL org.opencontainers.image.description="Deltadore Tydom to MQTT Bridge"
 
+# Security updates published since the base image was built
+RUN apk upgrade --no-cache
+
 # App base dir
 WORKDIR /app
 
